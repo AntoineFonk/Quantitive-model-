@@ -1,0 +1,106 @@
+# Mises à jour automatiques du modèle quant, sans PC allumé (GitHub Actions).
+#   - chaque lundi : le timing (« Faut-il investir ? ») ;
+#   - le premier jour ouvré du mois : le stock picking (« Quelles valeurs ? ») : données des deux indices, puis
+#     sélections du mois des trois modèles enregistrées dans l'historique des générations.
+# Déroulé : copie du dossier modele_quant du Google Drive sur le serveur de GitHub (sans les environnements Python, les
+# podcasts ni les comptes SEC), mettre_a_jour_tout.py, puis renvoi sur le Drive des seules données modifiées
+# (calibrage/donnees, calibrage/resultats, rapports, app/cache, app/generations). Le Drive les redescend ensuite sur
+# les PC. Mise en place : automatisation/LISEZMOI.md. À placer dans le dépôt GitHub : .github/workflows/mise_a_jour.yml
+name: Mise à jour des modèles
+
+on:
+  schedule:
+    - cron: "17 5 * * *"            # chaque jour à 5 h 17 UTC (6 h 17 à Paris l'hiver) ; ne fait que ce qui est dû
+  workflow_dispatch:                # bouton « Run workflow » de l'onglet Actions
+    inputs:
+      quoi:
+        description: "Que lancer ?"
+        type: choice
+        options: [auto, timing, stock-picking, les-deux]
+        default: auto
+
+concurrency:
+  group: modele-quant
+  cancel-in-progress: false
+
+env:
+  DOSSIER_DRIVE_ID: 1cJR99Q0jOVGu0vPiSc1B3uIVJFsQnJkj   # dossier « Finance Quantitative LA » du Google Drive
+
+jobs:
+  decider:
+    runs-on: ubuntu-latest
+    outputs:
+      options: ${{ steps.d.outputs.options }}
+    steps:
+      - id: d
+        shell: python
+        env:
+          QUOI: ${{ github.event.inputs.quoi || 'auto' }}
+        run: |
+          import datetime, os
+          d = datetime.date.today()
+          premier = d.weekday() < 5 and all(datetime.date(d.year, d.month, k).weekday() >= 5 for k in range(1, d.day))
+          choix = {"timing": ["--hebdo"], "stock-picking": ["--mensuel"], "les-deux": ["--hebdo", "--mensuel"]}
+          o = choix.get(os.environ["QUOI"])
+          if o is None:
+              o = (["--hebdo"] if d.weekday() == 0 else []) + (["--mensuel"] if premier else [])
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("options=" + " ".join(o) + "\n")
+          print(d, "->", " ".join(o) or "rien à faire aujourd'hui")
+
+  mettre_a_jour:
+    needs: decider
+    if: needs.decider.outputs.options != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - name: Accès au Google Drive (rclone)
+        env:
+          JETON: ${{ secrets.RCLONE_DRIVE_TOKEN }}
+        run: |
+          test -n "$JETON" || { echo "Secret RCLONE_DRIVE_TOKEN absent : voir automatisation/LISEZMOI.md"; exit 1; }
+          curl -fsSL https://rclone.org/install.sh | sudo bash > /dev/null
+          mkdir -p ~/.config/rclone
+          printf '[drive]\ntype = drive\nscope = drive\nroot_folder_id = %s\ntoken = %s\n' "$DOSSIER_DRIVE_ID" "$JETON" \
+            > ~/.config/rclone/rclone.conf
+          printf '%s\n' '- venv/**' '- .venv/**' '- **/__pycache__/**' '- desktop.ini' '- *.tmp' '- .agents/**' \
+            '- .claude/**' '- notebooks/**' '- rapports/**' '- _depot_section19_v1/**' '- calibrage/donnees/podcast/**' \
+            '- calibrage/donnees/sec/**' '- calibrage/donnees/_to_delete/**' '- automatisation/**' '+ **' > ~/telechargement.txt
+          printf '%s\n' '- **/__pycache__/**' '- desktop.ini' '- *.tmp' '- mise_a_jour.verrou' '+ calibrage/donnees/**' \
+            '+ calibrage/resultats/**' '+ rapports/**' '+ app/cache/**' '+ app/generations/**' '- **' > ~/envoi.txt
+
+      - name: Copie du dossier modele_quant depuis le Drive
+        run: |
+          rclone copy drive:modele_quant modele_quant --filter-from ~/telechargement.txt --transfers 8 --checkers 16 \
+            --fast-list --stats-one-line --stats 30s
+          du -sh modele_quant
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: modele_quant/requirements.txt
+
+      - name: Bibliothèques
+        run: pip install -q -r modele_quant/requirements.txt
+
+      - name: Mises à jour (${{ needs.decider.outputs.options }})
+        id: maj
+        continue-on-error: true                      # les données obtenues et le journal sont renvoyés quand même
+        working-directory: modele_quant
+        env:
+          TZ: Europe/Paris
+          PYTHONUTF8: "1"
+        run: python -W ignore mettre_a_jour_tout.py ${{ needs.decider.outputs.options }} --origine "GitHub Actions"
+
+      - name: Renvoi des données modifiées sur le Drive
+        if: always()
+        run: |
+          rclone copy modele_quant drive:modele_quant --filter-from ~/envoi.txt --update --transfers 8 --checkers 16 \
+            --fast-list --stats-one-line -v 2>&1 | grep -E "Copied|ERROR|Transferred" | tail -60
+
+      - name: Résultat
+        if: steps.maj.outcome == 'failure'
+        run: |
+          echo "Une étape au moins a échoué : détail dans app/cache/mise_a_jour_auto.log (Drive) et ci-dessus."
+          exit 1
