@@ -1,5 +1,6 @@
 # Mises à jour automatiques du modèle quant, sans PC allumé (GitHub Actions).
-#   - chaque lundi : le timing (« Faut-il investir ? ») ;
+#   - chaque matin du mardi au samedi (depuis le 07/11/2026 ; le lundi seulement avant) : Tempus, le timing, avec la
+#     clôture de la veille (rapport PDF le samedi) ;
 #   - le premier jour ouvré du mois : le stock picking (« Quelles valeurs ? ») : données des deux indices, puis
 #     sélections du mois des trois modèles enregistrées dans l'historique des générations.
 # Déroulé : copie du dossier modele_quant du Google Drive sur le serveur de GitHub (sans les environnements Python, les
@@ -43,7 +44,8 @@ jobs:
           choix = {"timing": ["--hebdo"], "stock-picking": ["--mensuel"], "les-deux": ["--hebdo", "--mensuel"]}
           o = choix.get(os.environ["QUOI"])
           if o is None:
-              o = (["--hebdo"] if d.weekday() == 0 else []) + (["--mensuel"] if premier else [])
+              tempus = 1 <= d.weekday() <= 5         # mardi → samedi, comme services/mise_a_jour.a_faire
+              o = (["--hebdo"] if tempus else []) + (["--mensuel"] if premier else [])
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write("options=" + " ".join(o) + "\n")
           print(d, "->", " ".join(o) or "rien à faire aujourd'hui")
