@@ -4,9 +4,11 @@
 #   - le premier jour ouvré du mois : le stock picking (« Quelles valeurs ? ») : données des deux indices, puis
 #     sélections du mois des trois modèles enregistrées dans l'historique des générations.
 # Déroulé : copie du dossier modele_quant du Google Drive sur le serveur de GitHub (sans les environnements Python, les
-# podcasts ni les comptes SEC), mettre_a_jour_tout.py, puis renvoi sur le Drive des seules données modifiées
-# (calibrage/donnees, calibrage/resultats, rapports, app/cache, app/generations). Le Drive les redescend ensuite sur
-# les PC. Mise en place : automatisation/LISEZMOI.md. À placer dans le dépôt GitHub : .github/workflows/mise_a_jour.yml
+# podcasts, les comptes SEC, les archives ni les données d'études), mettre_a_jour_tout.py, les pages du TOPIX 500, puis
+# renvoi sur le Drive des seuls fichiers écrits pendant le passage (calibrage/donnees, calibrage/resultats, rapports,
+# app/cache, app/generations). Le Drive les redescend ensuite sur les PC.
+# Allégé le 30/12/2026 : la copie prenait 20 à 70 minutes pour 4 700 fichiers, dont 2 200 archives jamais relues. Un
+# dossier ajouté à la liste d'exclusion ne doit être lu par aucune étape (CALIBRAGE.md, section 103). Mise en place : automatisation/LISEZMOI.md. À placer dans le dépôt GitHub : .github/workflows/mise_a_jour.yml
 name: Mise à jour des modèles
 
 on:
@@ -19,9 +21,13 @@ on:
         type: choice
         options: [auto, timing, stock-picking, les-deux]
         default: auto
+      essai:
+        description: "Essai : tout calculer sans rien envoyer sur le Drive"
+        type: boolean
+        default: false
 
 concurrency:
-  group: modele-quant
+  group: essai-allegement
   cancel-in-progress: false
 
 env:
@@ -54,7 +60,7 @@ jobs:
     needs: decider
     if: needs.decider.outputs.options != ''
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 330
     steps:
       - name: Accès au Google Drive (rclone)
         env:
@@ -67,15 +73,20 @@ jobs:
             > ~/.config/rclone/rclone.conf
           printf '%s\n' '- venv/**' '- .venv/**' '- **/__pycache__/**' '- desktop.ini' '- *.tmp' '- .agents/**' \
             '- .claude/**' '- notebooks/**' '- rapports/**' '- _depot_section19_v1/**' '- calibrage/donnees/podcast/**' \
-            '- calibrage/donnees/sec/**' '- calibrage/donnees/_to_delete/**' '- automatisation/**' '+ **' > ~/telechargement.txt
-          printf '%s\n' '- **/__pycache__/**' '- desktop.ini' '- *.tmp' '- mise_a_jour.verrou' '+ calibrage/donnees/**' \
-            '+ calibrage/resultats/**' '+ rapports/**' '+ app/cache/**' '+ app/generations/**' '- **' > ~/envoi.txt
+            '- calibrage/donnees/sec/**' '- automatisation/**' '- _to_delete/**' '- _sauvegardes/**' '- tests/**' \
+            '- calibrage/donnees/archives/*/**' '- calibrage/donnees/*/archives/**' '- idees_fable/**' \
+            '- retro_ingenierie/**' '- calibrage/recalibrage_survivant/resultats/**' \
+            '- calibrage/resultats/mesures_robustesse_tmp/**' '- app/cache/actions/russell3000_*' '+ **' > ~/telechargement.txt
 
+      # calibrage/donnees/archives/*.csv (à la racine du dossier) reste copié : telechargement.py récrirait l'original
+      # « _avant_correction » s'il ne le trouvait pas.
       - name: Copie du dossier modele_quant depuis le Drive
+        timeout-minutes: 90
         run: |
           rclone copy drive:modele_quant modele_quant --filter-from ~/telechargement.txt --transfers 8 --checkers 16 \
-            --fast-list --stats-one-line --stats 30s
-          du -sh modele_quant
+            --fast-list --stats-one-line --stats 30s --stats-log-level NOTICE
+          du -sh modele_quant ; find modele_quant -type f | wc -l
+          sleep 1 ; touch ~/debut_calculs
 
       - uses: actions/setup-python@v5
         with:
@@ -84,25 +95,61 @@ jobs:
           cache-dependency-path: modele_quant/requirements.txt
 
       - name: Bibliothèques
-        run: pip install -q -r modele_quant/requirements.txt
+        run: sudo apt-get install -y -q strace > /dev/null 2>&1; pip install -q -r modele_quant/requirements.txt
 
       - name: Mises à jour (${{ needs.decider.outputs.options }})
         id: maj
         continue-on-error: true                      # les données obtenues et le journal sont renvoyés quand même
+        timeout-minutes: 210                         # trop long : ce sont les calculs qui s'arrêtent, pas le renvoi
         working-directory: modele_quant
         env:
           TZ: Europe/Paris
           PYTHONUTF8: "1"
-        run: python -W ignore mettre_a_jour_tout.py ${{ needs.decider.outputs.options }} --origine "GitHub Actions"
+        run: strace -f -qq --seccomp-bpf -e trace=%file -e signal=none -o /tmp/trace1 python -W ignore mettre_a_jour_tout.py ${{ needs.decider.outputs.options }} --origine "GitHub Actions"
 
+      # Calculs des pages du TOPIX 500 (moins d'une minute), ici depuis le 30/12/2026 : le passage quotidien à part, dans
+      # le dépôt privé, recopiait tout le dossier pour eux (environ 700 minutes par mois). Même commande, même journal.
+      - name: Pages du TOPIX 500
+        id: topix
+        if: contains(needs.decider.outputs.options, '--hebdo') && steps.maj.outcome != 'skipped'
+        continue-on-error: true
+        timeout-minutes: 20
+        working-directory: modele_quant
+        env:
+          TZ: Europe/Paris
+          PYTHONUTF8: "1"
+        run: strace -f -qq --seccomp-bpf -e trace=%file -e signal=none -o /tmp/trace2 python -W ignore outils/mise_a_jour_topix500.py --pages --origine "GitHub Actions"
+
+      # Seuls les fichiers écrits depuis la fin de la copie (date de changement du fichier) sont envoyés : le Drive n'est
+      # plus parcouru en entier. --update : jamais un fichier plus récent sur le Drive remplacé.
       - name: Renvoi des données modifiées sur le Drive
+        if: always() && steps.maj.outcome != 'skipped'
+        env:
+          ESSAI: ${{ github.event.inputs.essai == 'true' && '--dry-run' || '--dry-run' }}
+        run: |
+          set -o pipefail
+          (cd modele_quant && for d in calibrage/donnees calibrage/resultats rapports app/cache app/generations; do
+             if [ -d "$d" ]; then find "$d" -type f -cnewer ~/debut_calculs -not -path '*/__pycache__/*' \
+               -not -name desktop.ini -not -name '*.tmp' -not -name mise_a_jour.verrou; fi
+           done) > ~/a_envoyer.txt
+          echo "$(wc -l < ~/a_envoyer.txt) fichiers à envoyer"
+          rclone copy modele_quant drive:modele_quant --files-from-raw ~/a_envoyer.txt --no-traverse --update $ESSAI \
+            --no-update-dir-modtime --transfers 8 --checkers 16 --stats-one-line -v 2>&1 \
+            | { grep -E "Copied|ERROR|NOTICE|Transferred" || true; } | tail -200
+
+      - name: Chemins ouverts
         if: always()
         run: |
-          rclone copy modele_quant drive:modele_quant --filter-from ~/envoi.txt --update --transfers 8 --checkers 16 \
-            --fast-list --stats-one-line -v 2>&1 | grep -E "Copied|ERROR|Transferred" | tail -60
+          cat /tmp/trace1 /tmp/trace2 | grep -oE '"[^"]*"' | tr -d '"' | grep -vE '^/(usr|opt|proc|sys|lib|etc|dev|tmp)|pycache|site-packages' \
+            | sed -E "s#^$PWD/modele_quant/##; s#[^/]+/\.\./##g" | sort | uniq -c > /tmp/chemins
+          wc -l /tmp/chemins
+          echo "== CHEMINS EXCLUS TOUCHES"
+          grep -E "donnees/archives|/archives/|idees_fable|retro_ingenierie|recalibrage_survivant|mesures_robustesse_tmp|russell3000|_to_delete|_sauvegardes|podcast|donnees/sec|notebooks|rapports|_depot_section|automatisation| tests" /tmp/chemins | head -150 || true
+          echo "== DOSSIERS LUS"
+          awk '{print $2}' /tmp/chemins | sed -E 's#/[^/]*$##' | sort | uniq -c | sort -rn | head -80
 
       - name: Résultat
-        if: steps.maj.outcome == 'failure'
+        if: steps.maj.outcome == 'failure' || steps.topix.outcome == 'failure'
         run: |
           echo "Une étape au moins a échoué : détail dans app/cache/mise_a_jour_auto.log (Drive) et ci-dessus."
           exit 1
